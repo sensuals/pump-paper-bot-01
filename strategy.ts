@@ -184,6 +184,29 @@ export interface Params {
   cppiMaxBps: number;
   /** Rank entry candidates by reserve growth instead of net flow. */
   sortByRqGrowth: boolean;
+  // --- bundle-history (early clustered buys) ---
+  /** Age window (slots) defining the early bundle buyer set. */
+  bundleWindow: number;
+  /** Bundle = at least this many distinct early non-creator buyers... */
+  bundleMinBuyers: number;
+  /** ...spending at least this much SOL (lamports) inside the bundle window. */
+  bundleMinSol: number;
+  /** Surge entries on bundled coins use the strong stake. */
+  surgeBundleBoost: boolean;
+  /** Surge entries only on bundled coins. */
+  surgeRequireBundle: boolean;
+  /** Flush: skip when the peak price is at least this far above the create price (bps, 0 = off). */
+  flushMaxPeakMultBps: number;
+  /** Flush: skip when the peak happened later than this age in slots (0 = off). */
+  flushPeakMaxAge: number;
+  /** Flush: skip when entry reserve exceeds this (lamports, 0 = off). */
+  flushMaxRq: number;
+  /** Flush: skip when early-bundle wallets made at least this share (bps) of peak-to-now sell SOL. */
+  flushMaxFlushByEBps: number;
+  /** Flush: require at least this many distinct non-bundle buyers since the trough (0 = off). */
+  flushMinNewBuyers: number;
+  /** Flush: require new-buyer buy SOL since the trough at least this (lamports, 0 = off). */
+  flushMinNewBuySol: number;
   /** First pyramid add uses this smaller step (bps). */
   firstAddStepBps: number;
   /** Stake cap for flush-mode positions. */
@@ -208,7 +231,7 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   minAge: 30,
   minReserve: 2_000_000_000,
-  maxReserve: 60_000_000_000,
+  maxReserve: 40_000_000_000,
   window: 30,
   minNetFlow: 3_000_000_000,
   minBuyers: 12,
@@ -262,7 +285,7 @@ export const DEFAULT_PARAMS: Params = {
   pbMaxDipBps: 4_500,
   stake: 50_000_000,
   minBuy: 10_000_000,
-  maxAdds: 6,
+  maxAdds: 12,
   addStepBps: 1_550,
   addDelay: 4,
   addFlowWindow: 10,
@@ -274,9 +297,9 @@ export const DEFAULT_PARAMS: Params = {
   addMinProfitBps: 2_000,
   sellShareBps: 9_000,
   tp1Bps: 10_000,
-  tp1PartBps: 2_500,
+  tp1PartBps: 6_000,
   slBps: 1_200,
-  slAfterTp1Bps: -3_000,
+  slAfterTp1Bps: -6_000,
   trailArmBps: 3_000,
   trailBps: 4_000,
   exitOnDevSell: true,
@@ -331,13 +354,24 @@ export const DEFAULT_PARAMS: Params = {
   cppiMinBps: 7_000,
   cppiMaxBps: 16_000,
   sortByRqGrowth: false,
+  bundleWindow: 5,
+  bundleMinBuyers: 4,
+  bundleMinSol: 500_000_000,
+  surgeBundleBoost: false,
+  surgeRequireBundle: true,
+  flushMaxPeakMultBps: 0,
+  flushPeakMaxAge: 0,
+  flushMaxRq: 0,
+  flushMaxFlushByEBps: 10_000,
+  flushMinNewBuyers: 0,
+  flushMinNewBuySol: 0,
   firstAddStepBps: 500,
   flushMaxStake: 3_500_000_000,
   staleSlots: 800,
   maxHold: 2_000,
   sellSlippageBps: 10_000,
   maxEntriesPerCoin: 2,
-  reentryCooldown: 400,
+  reentryCooldown: 800,
   tripTarget: 45,
   windowSeconds: 21_600,
   probeStake: 20_000_000,
@@ -390,6 +424,9 @@ interface Coin {
   bigSellAt: number;
   /** Distinct non-creator buyers within launchMaxAge slots of create. */
   earlyBuyers: Set<Pubkey>;
+  /** Distinct non-creator buyers within bundleWindow slots of create, and their buy SOL. */
+  bundleBuyers: Set<Pubkey>;
+  bundleBuySol: bigint;
   /** Own persistent impact on the curve: net quote added and tokens taken by our fills. */
   offQ: bigint;
   offT: bigint;
@@ -438,7 +475,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         mint, createSlot: slot, creator: '', trades: 0, lastTradeSlot: slot,
         recent: [], prices: [], feeBps: 125n, complete: false, done: false,
         buysSent: 0, spentSent: 0n, lastBuySlot: -1_000_000, lastBuyVq: 0n, lastBuyVt: 0n,
-        entries: 0, lastExitSlot: -1_000_000, devSellAt: -1_000_000, maxWhaleBuy: 0n, createVq: 0n, createVt: 0n, entryMode: 0, wonBefore: false, bigSellAt: -1_000_000, earlyBuyers: new Set(), offQ: 0n, offT: 0n,
+        entries: 0, lastExitSlot: -1_000_000, devSellAt: -1_000_000, maxWhaleBuy: 0n, createVq: 0n, createVt: 0n, entryMode: 0, wonBefore: false, bigSellAt: -1_000_000, earlyBuyers: new Set(), bundleBuyers: new Set(), bundleBuySol: 0n, offQ: 0n, offT: 0n,
       };
       coins.set(mint, c);
     }
@@ -513,6 +550,11 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     return true;
   }
 
+  /** Early clustered buying: enough distinct wallets spending enough SOL in the first slots. */
+  function isBundled(c: Coin): boolean {
+    return c.bundleBuyers.size >= P.bundleMinBuyers && c.bundleBuySol >= BigInt(P.bundleMinSol);
+  }
+
   function pullbackQualifies(c: Coin, slot: number, vq: bigint, vt: bigint): boolean {
     if (!P.pullbackEnabled) return false;
     let peak: PriceMark | null = null;
@@ -580,6 +622,10 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (e.is_buy && e.user !== c.creator) {
           if (sol > c.maxWhaleBuy) c.maxWhaleBuy = sol;
           if (e.slot - c.createSlot <= P.launchMaxAge) c.earlyBuyers.add(e.user);
+          if (e.slot - c.createSlot <= P.bundleWindow) {
+            c.bundleBuyers.add(e.user);
+            c.bundleBuySol += sol;
+          }
         }
         if (!e.is_buy && e.user !== c.creator && P.bigSellLamports > 0 && sol >= BigInt(P.bigSellLamports)) c.bigSellAt = e.slot;
         c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
@@ -826,7 +872,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       if (curve === undefined || curve.complete) continue;
       const vq = curve.virtual_quote_reserves;
       const vt = curve.virtual_token_reserves;
-      if (surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves) || (P.surge2Enabled && surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves, P.surge2Window, P.surge2MinFlow, P.surge2MinBuyers, P.surge2MinRqGrowth)) || pullbackQualifies(c, slot, vq, vt)) {
+      const surgeOk = (surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves) || (P.surge2Enabled && surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves, P.surge2Window, P.surge2MinFlow, P.surge2MinBuyers, P.surge2MinRqGrowth))) && (!P.surgeRequireBundle || isBundled(c));
+      if (surgeOk || pullbackQualifies(c, slot, vq, vt)) {
         let firstRq: bigint | null = null;
         for (const m of c.prices) {
           if (m.slot <= slot - P.window) continue;
@@ -883,6 +930,31 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         }
         if (trough === null) continue;
         if (!priceAtLeastBps(vq, vt, trough.vq, trough.vt, P.flushMinReclaimBps)) continue;
+        // Bundle-history filters: an early peak that ran too far, a flush dominated by the
+        // early bundle wallets themselves, or a reclaim with no genuinely new buyers are
+        // the weak reclaim shapes; each filter is off unless its parameter is set.
+        if (P.flushMaxPeakMultBps > 0 && c.createVq > 0n && priceAtLeastBps(peak.vq, peak.vt, c.createVq, c.createVt, P.flushMaxPeakMultBps)) continue;
+        if (P.flushPeakMaxAge > 0 && peak.slot - c.createSlot > P.flushPeakMaxAge) continue;
+        if (P.flushMaxRq > 0 && curve.real_quote_reserves > BigInt(P.flushMaxRq)) continue;
+        if (P.flushMaxFlushByEBps < 10_000 || P.flushMinNewBuyers > 0 || P.flushMinNewBuySol > 0) {
+          let sellE = 0n;
+          let sellAll = 0n;
+          const newBuyers = new Set<Pubkey>();
+          let newBuySol = 0n;
+          for (const t of c.recent) {
+            if (!t.isBuy && t.slot > peak.slot) {
+              sellAll += t.sol;
+              if (c.bundleBuyers.has(t.user)) sellE += t.sol;
+            }
+            if (t.isBuy && t.slot > trough.slot && t.user !== c.creator && !c.bundleBuyers.has(t.user)) {
+              newBuyers.add(t.user);
+              newBuySol += t.sol;
+            }
+          }
+          if (P.flushMaxFlushByEBps < 10_000 && sellAll > 0n && sellE * BPS >= sellAll * BigInt(P.flushMaxFlushByEBps)) continue;
+          if (newBuyers.size < P.flushMinNewBuyers) continue;
+          if (newBuySol < BigInt(P.flushMinNewBuySol)) continue;
+        }
         const f = windowFlow(c, slot, P.flushFlowWindow);
         if (f.net < BigInt(P.flushMinFlow) || f.buyers < P.flushMinBuyers) continue;
         candidates.push({ c, flow: f.net, launch: false, mature: false, clean: false, flush: true });
@@ -942,7 +1014,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       else if (clean) c.entryMode = 2;
       else if (mature) c.entryMode = 1;
       else if (c.buysSent === 0) c.entryMode = 0;
-      const strong = flow >= BigInt(P.strongFlow) || (P.strongRqGrowth > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth)) || (P.reentryStrong && c.wonBefore);
+      const strong = flow >= BigInt(P.strongFlow) || (P.strongRqGrowth > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth)) || (P.reentryStrong && c.wonBefore) || (P.surgeBundleBoost && !flush && !clean && !mature && isBundled(c));
       const strong2 = P.strongRqGrowth2 > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth2);
       tryBuy(c, launch ? BigInt(P.launchStake) : clean ? BigInt(P.cleanStake) : flush ? (flow >= BigInt(P.flushStrongFlow) ? BigInt(P.flushStakeStrong) : BigInt(P.flushStake)) : mature ? BigInt(P.matureStake) : strong2 ? BigInt(P.stakeStrong2) : strong ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
     }
