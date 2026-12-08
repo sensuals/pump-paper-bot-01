@@ -38,6 +38,8 @@ export interface Params {
   nearPeakBps: number;
   /** Require second-half flow >= first-half flow. */
   requireAccel: boolean;
+  /** Accel check allows second-half flow this far (bps) below first-half. */
+  accelTolBps: number;
   /** Oldest age (slots since create) for a surge entry. */
   maxAge: number;
   /** Real reserve growth across the window (lamports) at least this. */
@@ -47,6 +49,12 @@ export interface Params {
   /** Stake (lamports) when window net flow reaches strongFlow; base stake otherwise. */
   stakeStrong: number;
   strongFlow: number;
+  /** Stake strong also when window reserve growth reaches this (0 = off). */
+  strongRqGrowth: number;
+  /** Skip surge entries where the creator's window buys exceed this share (bps) of buy flow. */
+  maxDevShareBps: number;
+  /** Re-enter coins that previously exited in profit at strong stake. */
+  reentryStrong: boolean;
   /** Exit when real reserve falls this far (bps) under its peak while held. */
   drainExitBps: number;
   /** Launch mode: enter fresh coins whose early flow is whale-led and organic. */
@@ -56,6 +64,29 @@ export interface Params {
   launchMinWhale: number;
   launchMinBuyers: number;
   launchStake: number;
+  /** Mature mode: older coins already up from create, still flowing. */
+  matureEnabled: boolean;
+  matureMinAge: number;
+  matureMinFlow: number;
+  matureMinBuyers: number;
+  matureMinRq: number;
+  matureMaxRq: number;
+  matureMinRunupBps: number;
+  matureStake: number;
+  matureMaxAdds: number;
+  matureAddLamports: number;
+  matureTp1Bps: number;
+  matureTp1PartBps: number;
+  matureSlAfterTp1Bps: number;
+  matureTrailArmBps: number;
+  matureTrailBps: number;
+  matureMaxHold: number;
+  matureAddStepBps: number;
+  matureAddDelay: number;
+  matureAddMinProfitBps: number;
+  matureMaxStake: number;
+  /** Suppress the trailing exit while real reserve is at least this (0 = off). */
+  gradHoldRq: number;
   // --- pullback entry ---
   pullbackEnabled: boolean;
   pbWindow: number;
@@ -69,6 +100,10 @@ export interface Params {
   addStepBps: number;
   addDelay: number;
   addFlowWindow: number;
+  /** An add needs net flow over addFlowWindow at least this (lamports). */
+  addFlowMin: number;
+  /** No adds while real reserve is above this (0 = off). */
+  addMaxRq: number;
   maxStakePerCoin: number;
   buySlippageBps: number;
   /** Total stake per coin at most this share (bps) of the coin's current real reserve. */
@@ -89,6 +124,19 @@ export interface Params {
   /** Exit when net flow over exitFlowWindow slots falls to this (lamports, negative). */
   exitFlowMin: number;
   exitFlowWindow: number;
+  /** Exit when a single non-creator sell of at least this lands while held (0 = off). */
+  bigSellLamports: number;
+  /** Big-sell exit only while position value is below cost*(1+this/10000). */
+  bigSellMaxProfitBps: number;
+  /** Second, slower surge trigger on a longer window. */
+  surge2Enabled: boolean;
+  surge2Window: number;
+  surge2MinFlow: number;
+  surge2MinBuyers: number;
+  surge2MinRqGrowth: number;
+  /** Surge entry price vs create price bounds (bps). */
+  surgeMinRunupBps: number;
+  surgeMaxRunupBps: number;
   staleSlots: number;
   maxHold: number;
   sellSlippageBps: number;
@@ -117,11 +165,15 @@ export const DEFAULT_PARAMS: Params = {
   maxUpBps: 8_000,
   nearPeakBps: 800,
   requireAccel: true,
+  accelTolBps: 0,
   maxAge: 100000,
   minRqGrowth: 8_000_000_000,
   maxBuyerShareBps: 5_000,
   stakeStrong: 400_000_000,
   strongFlow: 5_000_000_000,
+  strongRqGrowth: 0,
+  maxDevShareBps: 10_000,
+  reentryStrong: false,
   drainExitBps: 10000,
   launchEnabled: false,
   launchMaxAge: 12,
@@ -129,6 +181,27 @@ export const DEFAULT_PARAMS: Params = {
   launchMinWhale: 2_000_000_000,
   launchMinBuyers: 3,
   launchStake: 150_000_000,
+  matureEnabled: false,
+  matureMinAge: 500,
+  matureMinFlow: 750_000_000,
+  matureMinBuyers: 5,
+  matureMinRq: 2_000_000_000,
+  matureMaxRq: 30_000_000_000,
+  matureMinRunupBps: 5_000,
+  matureStake: 100_000_000,
+  matureMaxAdds: 10,
+  matureAddLamports: 1_000_000_000,
+  matureTp1Bps: 2_000,
+  matureTp1PartBps: 7_000,
+  matureSlAfterTp1Bps: -1_000,
+  matureTrailArmBps: 3_000,
+  matureTrailBps: 1_500,
+  matureMaxHold: 3_000,
+  matureAddStepBps: 500,
+  matureAddDelay: 5,
+  matureAddMinProfitBps: 1_000,
+  matureMaxStake: 1_500_000_000,
+  gradHoldRq: 0,
   pullbackEnabled: false,
   pbWindow: 300,
   pbMinPeakReserve: 3_000_000_000,
@@ -138,27 +211,38 @@ export const DEFAULT_PARAMS: Params = {
   minBuy: 10_000_000,
   maxAdds: 6,
   addStepBps: 1_500,
-  addDelay: 5,
+  addDelay: 4,
   addFlowWindow: 10,
-  maxStakePerCoin: 2_000_000_000,
+  addFlowMin: 0,
+  addMaxRq: 0,
+  maxStakePerCoin: 2_300_000_000,
   buySlippageBps: 10_000,
   stakeShareBps: 800,
   addMinProfitBps: 2_000,
   sellShareBps: 9_000,
   tp1Bps: 10_000,
-  tp1PartBps: 2_000,
+  tp1PartBps: 2_500,
   slBps: 1_200,
-  slAfterTp1Bps: -2_000,
+  slAfterTp1Bps: -3_000,
   trailArmBps: 3_000,
   trailBps: 4_000,
   exitOnDevSell: true,
   exitFlowMin: -1_000_000_000_000,
   exitFlowWindow: 10,
+  bigSellLamports: 0,
+  bigSellMaxProfitBps: 3_000,
+  surge2Enabled: false,
+  surge2Window: 60,
+  surge2MinFlow: 5_000_000_000,
+  surge2MinBuyers: 15,
+  surge2MinRqGrowth: 12_000_000_000,
+  surgeMinRunupBps: 7_000,
+  surgeMaxRunupBps: 1_000_000,
   staleSlots: 800,
   maxHold: 2_000,
   sellSlippageBps: 10_000,
   maxEntriesPerCoin: 2,
-  reentryCooldown: 400,
+  reentryCooldown: 500,
   tripTarget: 45,
   windowSeconds: 21_600,
   probeStake: 20_000_000,
@@ -204,6 +288,11 @@ interface Coin {
   devSellAt: number;
   /** Largest single non-creator buy seen so far (lamports). */
   maxWhaleBuy: bigint;
+  createVq: bigint;
+  createVt: bigint;
+  entryMode: number;
+  wonBefore: boolean;
+  bigSellAt: number;
   /** Distinct non-creator buyers within launchMaxAge slots of create. */
   earlyBuyers: Set<Pubkey>;
   /** Own persistent impact on the curve: net quote added and tokens taken by our fills. */
@@ -212,6 +301,7 @@ interface Coin {
 }
 
 interface Held {
+  mode: number;
   openedSlot: number;
   best: bigint;
   tookTp1: boolean;
@@ -251,14 +341,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         mint, createSlot: slot, creator: '', trades: 0, lastTradeSlot: slot,
         recent: [], prices: [], feeBps: 125n, complete: false, done: false,
         buysSent: 0, spentSent: 0n, lastBuySlot: -1_000_000, lastBuyVq: 0n, lastBuyVt: 0n,
-        entries: 0, lastExitSlot: -1_000_000, devSellAt: -1_000_000, maxWhaleBuy: 0n, earlyBuyers: new Set(), offQ: 0n, offT: 0n,
+        entries: 0, lastExitSlot: -1_000_000, devSellAt: -1_000_000, maxWhaleBuy: 0n, createVq: 0n, createVt: 0n, entryMode: 0, wonBefore: false, bigSellAt: -1_000_000, earlyBuyers: new Set(), offQ: 0n, offT: 0n,
       };
       coins.set(mint, c);
     }
     return c;
   }
 
-  function windowFlow(c: Coin, slot: number, w: number): { net: bigint; buyers: number; first: bigint; second: bigint; maxShareBps: number } {
+  function windowFlow(c: Coin, slot: number, w: number): { net: bigint; buyers: number; first: bigint; second: bigint; maxShareBps: number; devShareBps: number } {
     let net = 0n;
     let first = 0n;
     let second = 0n;
@@ -285,31 +375,44 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (share > maxShareBps) maxShareBps = share;
       }
     }
-    return { net, buyers: buyers.size, first, second, maxShareBps };
+    let devBuy = 0n;
+    let allBuy = 0n;
+    for (const t of c.recent) {
+      if (t.slot <= slot - w || !t.isBuy) continue;
+      allBuy += t.sol;
+      if (t.user === c.creator) devBuy += t.sol;
+    }
+    const devShareBps = allBuy > 0n ? Number((devBuy * BPS) / allBuy) : 0;
+    return { net, buyers: buyers.size, first, second, maxShareBps, devShareBps };
   }
 
-  function surgeQualifies(c: Coin, slot: number, vq: bigint, vt: bigint, reserve: bigint): boolean {
+  function surgeQualifies(c: Coin, slot: number, vq: bigint, vt: bigint, reserve: bigint, w = P.window, minFlow = P.minNetFlow, minBuyers = P.minBuyers, minRqGrowth = P.minRqGrowth): boolean {
     if (slot - c.createSlot < P.minAge) return false;
     if (slot - c.createSlot > P.maxAge) return false;
     if (reserve < BigInt(P.minReserve) || reserve > BigInt(P.maxReserve)) return false;
-    const f = windowFlow(c, slot, P.window);
-    if (f.net < BigInt(P.minNetFlow)) return false;
-    if (f.buyers < P.minBuyers) return false;
+    const f = windowFlow(c, slot, w);
+    if (f.net < BigInt(minFlow)) return false;
+    if (f.buyers < minBuyers) return false;
     // Window price marks: first mark in window and the peak mark in window.
     let firstMark: PriceMark | null = null;
     let peakMark: PriceMark | null = null;
     for (const m of c.prices) {
-      if (m.slot <= slot - P.window) continue;
+      if (m.slot <= slot - w) continue;
       if (firstMark === null) firstMark = m;
       if (peakMark === null || m.vq * peakMark.vt > peakMark.vq * m.vt) peakMark = m;
     }
     if (firstMark === null || peakMark === null) return false;
-    if (reserve - firstMark.rq < BigInt(P.minRqGrowth)) return false;
+    if (reserve - firstMark.rq < BigInt(minRqGrowth)) return false;
     if (f.maxShareBps > P.maxBuyerShareBps) return false;
+    if (f.devShareBps > P.maxDevShareBps) return false;
+    if (c.createVq > 0n) {
+      if (!priceAtLeastBps(vq, vt, c.createVq, c.createVt, P.surgeMinRunupBps)) return false;
+      if (priceAtLeastBps(vq, vt, c.createVq, c.createVt, P.surgeMaxRunupBps)) return false;
+    }
     if (!priceAtLeastBps(vq, vt, firstMark.vq, firstMark.vt, P.minUpBps)) return false;
     if (priceAtLeastBps(vq, vt, firstMark.vq, firstMark.vt, P.maxUpBps)) return false;
     if (!priceAtLeastBps(vq, vt, peakMark.vq, peakMark.vt, -P.nearPeakBps)) return false;
-    if (P.requireAccel && f.second < (f.first > 0n ? f.first : 0n)) return false;
+    if (P.requireAccel && f.second * BPS < (f.first > 0n ? f.first : 0n) * (BPS - BigInt(P.accelTolBps))) return false;
     return true;
   }
 
@@ -381,8 +484,13 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           if (sol > c.maxWhaleBuy) c.maxWhaleBuy = sol;
           if (e.slot - c.createSlot <= P.launchMaxAge) c.earlyBuyers.add(e.user);
         }
+        if (!e.is_buy && e.user !== c.creator && P.bigSellLamports > 0 && sol >= BigInt(P.bigSellLamports)) c.bigSellAt = e.slot;
         c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
         if (c.recent.length > 600) c.recent.splice(0, c.recent.length - 600);
+        if (c.createVq === 0n) {
+          c.createVq = BigInt(e.virtual_quote_reserves);
+          c.createVt = BigInt(e.virtual_token_reserves);
+        }
         c.prices.push({
           slot: e.slot,
           vq: BigInt(e.virtual_quote_reserves),
@@ -427,7 +535,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (h !== undefined && h.probe) held.delete(f.mint);
       }
       if (f.side === 'buy' && f.status === 'filled' && !held.has(f.mint)) {
-        held.set(f.mint, { openedSlot: f.slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n });
+        held.set(f.mint, { mode: coins.get(f.mint)?.entryMode ?? 0, openedSlot: f.slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n });
       }
     }
 
@@ -458,7 +566,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         c.lastBuyVq = curve.virtual_quote_reserves;
         c.lastBuyVt = curve.virtual_token_reserves;
       }
-      if (probe && !held.has(c.mint)) held.set(c.mint, { openedSlot: slot, best: 0n, tookTp1: false, probe: true, peakRq: 0n });
+      if (probe && !held.has(c.mint)) held.set(c.mint, { mode: 0, openedSlot: slot, best: 0n, tookTp1: false, probe: true, peakRq: 0n });
       return true;
     };
 
@@ -494,7 +602,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const c = coins.get(mint);
       const curve = state.curves.get(mint);
       if (c === undefined || curve === undefined || curve.complete) continue;
-      const h = held.get(mint) ?? { openedSlot: slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n };
+      const h = held.get(mint) ?? { mode: c.entryMode, openedSlot: slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n };
       held.set(mint, h);
       if (curve.real_quote_reserves > h.peakRq) h.peakRq = curve.real_quote_reserves;
       const eff = effReserves(c, curve.virtual_quote_reserves, curve.virtual_token_reserves);
@@ -509,22 +617,32 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         else if (value * BPS <= cost * (BPS - BigInt(P.probeSlBps))) exitAll = true;
         else if (age >= P.probeMaxHold) exitAll = true;
       } else {
-        if (!h.tookTp1 && value * BPS >= cost * (BPS + BigInt(P.tp1Bps))) {
-          sellTokens = (pos.token_amount * BigInt(P.tp1PartBps)) / BPS;
+        const m = h.mode === 1;
+        const tp1 = m ? P.matureTp1Bps : P.tp1Bps;
+        const tp1Part = m ? P.matureTp1PartBps : P.tp1PartBps;
+        const slAfter = m ? P.matureSlAfterTp1Bps : P.slAfterTp1Bps;
+        const tArm = m ? P.matureTrailArmBps : P.trailArmBps;
+        const tBps = m ? P.matureTrailBps : P.trailBps;
+        const mHold = m ? P.matureMaxHold : P.maxHold;
+        if (!h.tookTp1 && value * BPS >= cost * (BPS + BigInt(tp1))) {
+          sellTokens = (pos.token_amount * BigInt(tp1Part)) / BPS;
           h.tookTp1 = true;
           h.best = 0n;
         } else {
-          const slNow = h.tookTp1 ? P.slAfterTp1Bps : P.slBps;
+          const slNow = h.tookTp1 ? slAfter : P.slBps;
+          const gradHold = P.gradHoldRq > 0 && curve.real_quote_reserves >= BigInt(P.gradHoldRq);
           if (value * BPS <= cost * (BPS - BigInt(slNow))) exitAll = true;
-          else if (h.best * BPS >= cost * (BPS + BigInt(P.trailArmBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exitAll = true;
+          else if (!gradHold && h.best * BPS >= cost * (BPS + BigInt(tArm)) && value * BPS <= h.best * (BPS - BigInt(tBps))) exitAll = true;
           else if (P.exitOnDevSell && c.devSellAt >= h.openedSlot) exitAll = true;
+          else if (P.bigSellLamports > 0 && c.bigSellAt >= h.openedSlot && value * BPS <= cost * (BPS + BigInt(P.bigSellMaxProfitBps))) exitAll = true;
           else if (windowFlow(c, slot, P.exitFlowWindow).net <= BigInt(P.exitFlowMin)) exitAll = true;
           else if (h.peakRq > 0n && curve.real_quote_reserves * BPS <= h.peakRq * (BPS - BigInt(P.drainExitBps))) exitAll = true;
           else if (slot - c.lastTradeSlot >= P.staleSlots) exitAll = true;
-          else if (age >= P.maxHold) exitAll = true;
+          else if (age >= mHold) exitAll = true;
         }
       }
       if (exitAll) {
+        if (value > cost) c.wonBefore = true;
         if (trySell(mint, pos.token_amount)) slotsFree += 1;
       } else if (sellTokens > 0n) {
         trySell(mint, sellTokens);
@@ -539,6 +657,23 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const h = held.get(mint);
       if (c === undefined || curve === undefined || curve.complete || h === undefined || h.probe) continue;
       if (selling.has(mint)) continue;
+      if (h.mode === 1) {
+        if (c.buysSent > P.matureMaxAdds) continue;
+        if (slot - c.lastBuySlot < P.matureAddDelay) continue;
+        if (c.spentSent >= BigInt(P.matureMaxStake)) continue;
+        if (c.lastBuyVq === 0n) continue;
+        const mvq = curve.virtual_quote_reserves;
+        const mvt = curve.virtual_token_reserves;
+        if (!priceAtLeastBps(mvq, mvt, c.lastBuyVq, c.lastBuyVt, P.matureAddStepBps)) continue;
+        const effM = effReserves(c, mvq, mvt);
+        const mvalue = sellValue(pos.token_amount, effM.vq, effM.vt, c.feeBps) - tx;
+        if (mvalue * BPS < pos.cost_lamports * (BPS + BigInt(P.matureAddMinProfitBps))) continue;
+        const mcap = state.maxBuyLamports(mint);
+        const room = BigInt(P.matureMaxStake) - c.spentSent;
+        const tgt = mcap < BigInt(P.matureAddLamports) ? mcap : BigInt(P.matureAddLamports);
+        tryBuy(c, tgt < room ? tgt : room, false);
+        continue;
+      }
       if (c.buysSent > P.maxAdds) continue;
       if (slot - c.lastBuySlot < P.addDelay) continue;
       if (c.spentSent >= BigInt(P.maxStakePerCoin)) continue;
@@ -549,8 +684,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const effA = effReserves(c, vq, vt);
       const value = sellValue(pos.token_amount, effA.vq, effA.vt, c.feeBps) - tx;
       if (value * BPS < pos.cost_lamports * (BPS + BigInt(P.addMinProfitBps))) continue;
+      if (P.addMaxRq > 0 && curve.real_quote_reserves > BigInt(P.addMaxRq)) continue;
       const f = windowFlow(c, slot, P.addFlowWindow);
-      if (f.net < 0n) continue;
+      if (f.net < BigInt(P.addFlowMin)) continue;
       const shareCap = (curve.real_quote_reserves * BigInt(P.stakeShareBps)) / BPS;
       if (c.spentSent >= shareCap) continue;
       const roomStake = (BigInt(P.maxStakePerCoin) < shareCap ? BigInt(P.maxStakePerCoin) : shareCap) - c.spentSent;
@@ -560,7 +696,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     }
 
     // --- entries ---
-    const candidates: { c: Coin; flow: bigint; launch: boolean }[] = [];
+    const candidates: { c: Coin; flow: bigint; launch: boolean; mature?: boolean; rqGrowth?: bigint }[] = [];
     for (const mint of touched) {
       const c = coins.get(mint);
       if (c === undefined || c.done || c.complete) continue;
@@ -570,8 +706,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       if (curve === undefined || curve.complete) continue;
       const vq = curve.virtual_quote_reserves;
       const vt = curve.virtual_token_reserves;
-      if (surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves) || pullbackQualifies(c, slot, vq, vt)) {
-        candidates.push({ c, flow: windowFlow(c, slot, P.window).net, launch: false });
+      if (surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves) || (P.surge2Enabled && surgeQualifies(c, slot, vq, vt, curve.real_quote_reserves, P.surge2Window, P.surge2MinFlow, P.surge2MinBuyers, P.surge2MinRqGrowth)) || pullbackQualifies(c, slot, vq, vt)) {
+        let firstRq: bigint | null = null;
+        for (const m of c.prices) {
+          if (m.slot <= slot - P.window) continue;
+          firstRq = m.rq;
+          break;
+        }
+        candidates.push({ c, flow: windowFlow(c, slot, P.window).net, launch: false, rqGrowth: firstRq === null ? 0n : curve.real_quote_reserves - firstRq });
       }
     }
     if (P.launchEnabled) {
@@ -593,10 +735,33 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         candidates.push({ c, flow: c.maxWhaleBuy, launch: true });
       }
     }
+    if (P.matureEnabled && slotsFree >= 3) {
+      const alreadyM = new Set(candidates.map((x) => x.c.mint));
+      for (const mint of touched) {
+        if (alreadyM.has(mint)) continue;
+        const c = coins.get(mint);
+        if (c === undefined || c.done || c.complete) continue;
+        if (state.positions.has(mint) || held.has(mint)) continue;
+        if (slot - c.lastExitSlot < P.reentryCooldown) continue;
+        if (slot - c.createSlot < P.matureMinAge) continue;
+        if (c.createVq === 0n) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        const rq = curve.real_quote_reserves;
+        if (rq < BigInt(P.matureMinRq) || rq > BigInt(P.matureMaxRq)) continue;
+        if (!priceAtLeastBps(curve.virtual_quote_reserves, curve.virtual_token_reserves, c.createVq, c.createVt, P.matureMinRunupBps)) continue;
+        const f = windowFlow(c, slot, P.window);
+        if (f.net < BigInt(P.matureMinFlow) || f.buyers < P.matureMinBuyers) continue;
+        candidates.push({ c, flow: f.net, launch: false, mature: true });
+      }
+    }
     candidates.sort((a, b) => (a.flow > b.flow ? -1 : a.flow < b.flow ? 1 : a.c.mint < b.c.mint ? -1 : 1));
-    for (const { c, flow, launch } of candidates) {
+    for (const { c, flow, launch, mature, rqGrowth } of candidates) {
       if (slotsFree <= 0 || orderRoom <= 0) break;
-      tryBuy(c, launch ? BigInt(P.launchStake) : flow >= BigInt(P.strongFlow) ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
+      if (mature) c.entryMode = 1;
+      else if (c.buysSent === 0) c.entryMode = 0;
+      const strong = flow >= BigInt(P.strongFlow) || (P.strongRqGrowth > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth)) || (P.reentryStrong && c.wonBefore);
+      tryBuy(c, launch ? BigInt(P.launchStake) : mature ? BigInt(P.matureStake) : strong ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
     }
 
     // --- guardrail probes ---
