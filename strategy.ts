@@ -16,7 +16,9 @@
 // on fresh net buying, is bought for the second leg, with faster 5% pyramid steps, a
 // +150% first take-profit, and its own trail. Losers are cut at -12%, on a creator sell,
 // on staleness, or at a 2000-slot hold cap, and a coin is not re-entered for 1600 slots
-// after an exit.
+// after an exit. Revision: a position still at or under cost+5% after 300 slots is
+// time-stopped (stagnant capital is recycled instead of drifting), and the staleness
+// window is 300 slots, which lifted block-resample robustness without giving up net.
 //
 // Determinism: a pure function of the batches fed in. No clock, no randomness, no I/O. Time
 // is slots and event timestamps from the data itself. The hello caps bound every reply: at
@@ -252,6 +254,26 @@ export interface Params {
   /** Pause new surge entries while realized PnL sits at least this far (lamports) under
    *  its peak (0 = off). Flush entries continue. */
   ddPauseLamports: number;
+  /** Time-stop: exit a non-probe position held at least this many slots whose value is at
+   *  most cost*(1+timeStopMaxProfitBps) (0 = off). Cuts positions that never got going
+   *  instead of letting them drift across regime boundaries. */
+  timeStopSlots: number;
+  timeStopMaxProfitBps: number;
+  /** Time-stop applies only to surge-mode positions (flush reclaims run slower). */
+  timeStopSurgeOnly: boolean;
+  /** Reserve time-stop: exit when held at least this many slots and the real reserve is
+   *  below the reserve at entry (0 = off). */
+  rqTimeStopSlots: number;
+  /** Negative-flow exit gating: the exitFlowMin exit only fires at or after this age and
+   *  while value is at most cost*(1+negFlowMaxProfitBps) (defaults: always, any profit). */
+  negFlowMinAge: number;
+  negFlowMaxProfitBps: number;
+  /** Market-regime sizing: when aggregate net flow across all coins over the last
+   *  regimeWindow slots is below regimeFlowMin (lamports), non-probe stakes scale by
+   *  regimeStakeBps (regimeWindow 0 = off). A market signal, not realized PnL. */
+  regimeWindow: number;
+  regimeFlowMin: number;
+  regimeStakeBps: number;
   /** Stake cap for flush-mode positions. */
   flushMaxStake: number;
   staleSlots: number;
@@ -427,8 +449,17 @@ export const DEFAULT_PARAMS: Params = {
   probeBundleOnly: false,
   marginalStakeBps: 10_000,
   ddPauseLamports: 0,
+  timeStopSlots: 300,
+  timeStopMaxProfitBps: 500,
+  timeStopSurgeOnly: false,
+  rqTimeStopSlots: 0,
+  negFlowMinAge: 0,
+  negFlowMaxProfitBps: 1_000_000,
+  regimeWindow: 0,
+  regimeFlowMin: 0,
+  regimeStakeBps: 10_000,
   flushMaxStake: 5_000_000_000,
-  staleSlots: 400,
+  staleSlots: 300,
   maxHold: 1_400,
   sellSlippageBps: 10_000,
   maxEntriesPerCoin: 2,
@@ -503,6 +534,8 @@ interface Held {
   tookTp2: boolean;
   probe: boolean;
   peakRq: bigint;
+  /** Real reserve at the first buy fill (0 = unknown yet). */
+  entryRq: bigint;
 }
 
 export interface Strategy {
@@ -532,6 +565,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   let peakRealized = 0n;
   let firstTs = -1;
   let lastTs = -1;
+  /** Per-batch aggregate net trade flow across every coin (market regime signal). */
+  const aggFlow: { slot: number; net: bigint }[] = [];
+
+  function aggFlowWindow(slot: number, w: number): bigint {
+    let net = 0n;
+    for (const a of aggFlow) if (a.slot > slot - w) net += a.net;
+    return net;
+  }
 
   function coinOf(mint: Pubkey, slot: number): Coin {
     let c = coins.get(mint);
@@ -668,6 +709,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     const spentThisBatch = new Map<Pubkey, bigint>();
 
     const touched = new Set<Pubkey>();
+    let batchNetFlow = 0n;
     for (const e of batch.events) {
       touched.add(e.mint);
       if (e.event === 'CreateEvent') {
@@ -680,6 +722,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       } else if (e.event === 'TradeEvent') {
         const c = coinOf(e.mint, e.slot);
         const sol = BigInt(e.quote_amount);
+        batchNetFlow += e.is_buy ? sol : -sol;
         c.trades += 1;
         c.lastTradeSlot = e.slot;
         c.feeBps = BigInt(e.fee_basis_points) + BigInt(e.creator_fee_basis_points);
@@ -713,6 +756,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         coinOf(e.mint, e.slot).complete = true;
       }
     }
+    aggFlow.push({ slot, net: batchNetFlow });
+    if (aggFlow.length > 2000) aggFlow.splice(0, aggFlow.length - 2000);
+    const regimeWeak = P.regimeWindow > 0 && aggFlowWindow(slot, P.regimeWindow) < BigInt(P.regimeFlowMin);
     for (const f of batch.fills) {
       if (f.status === 'filled' && !f.client_id.startsWith('_')) {
         const b = basis.get(f.mint) ?? { tokens: 0n, cost: 0n };
@@ -756,7 +802,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (h !== undefined && h.probe) held.delete(f.mint);
       }
       if (f.side === 'buy' && f.status === 'filled' && !held.has(f.mint)) {
-        held.set(f.mint, { mode: coins.get(f.mint)?.entryMode ?? 0, openedSlot: f.slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n });
+        held.set(f.mint, { mode: coins.get(f.mint)?.entryMode ?? 0, openedSlot: f.slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n, entryRq: 0n });
       }
     }
 
@@ -779,6 +825,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (mult > P.cppiMaxBps) mult = P.cppiMaxBps;
         scaled = (target * BigInt(mult)) / BPS;
       }
+      if (regimeWeak && !probe) scaled = (scaled * BigInt(P.regimeStakeBps)) / BPS;
       const amount = scaled < room ? scaled : room;
       if (amount < BigInt(P.minBuy)) return false;
       if (free < amount + tx) return false;
@@ -797,7 +844,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         c.lastBuyVt = curve.virtual_token_reserves;
         c.lastBuyRq = curve.real_quote_reserves;
       }
-      if (probe && !held.has(c.mint)) held.set(c.mint, { mode: 0, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: true, peakRq: 0n });
+      if (probe && !held.has(c.mint)) held.set(c.mint, { mode: 0, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: true, peakRq: 0n, entryRq: 0n });
       return true;
     };
 
@@ -833,8 +880,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const c = coins.get(mint);
       const curve = state.curves.get(mint);
       if (c === undefined || curve === undefined || curve.complete) continue;
-      const h = held.get(mint) ?? { mode: c.entryMode, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n };
+      const h = held.get(mint) ?? { mode: c.entryMode, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n, entryRq: 0n };
       held.set(mint, h);
+      if (h.entryRq === 0n) h.entryRq = curve.real_quote_reserves;
       if (curve.real_quote_reserves > h.peakRq) h.peakRq = curve.real_quote_reserves;
       const eff = effReserves(c, curve.virtual_quote_reserves, curve.virtual_token_reserves);
       const value = sellValue(pos.token_amount, eff.vq, eff.vt, c.feeBps) - tx;
@@ -878,7 +926,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           else if (!gradHold && h.best * BPS >= cost * (BPS + BigInt(tArm)) && value * BPS <= h.best * (BPS - BigInt(tBps))) exitAll = true;
           else if (P.exitOnDevSell && c.devSellAt >= h.openedSlot && devSellBig) exitAll = true;
           else if (P.bigSellLamports > 0 && c.bigSellAt >= h.openedSlot && value * BPS <= cost * (BPS + BigInt(P.bigSellMaxProfitBps))) exitAll = true;
-          else if (windowFlow(c, slot, P.exitFlowWindow).net <= BigInt(P.exitFlowMin)) exitAll = true;
+          else if (age >= P.negFlowMinAge && value * BPS <= cost * (BPS + BigInt(P.negFlowMaxProfitBps)) && windowFlow(c, slot, P.exitFlowWindow).net <= BigInt(P.exitFlowMin)) exitAll = true;
+          else if (P.timeStopSlots > 0 && (!P.timeStopSurgeOnly || h.mode === 0) && age >= P.timeStopSlots && value * BPS <= cost * (BPS + BigInt(P.timeStopMaxProfitBps))) exitAll = true;
+          else if (P.rqTimeStopSlots > 0 && age >= P.rqTimeStopSlots && h.entryRq > 0n && curve.real_quote_reserves < h.entryRq) exitAll = true;
           else if (h.peakRq > 0n && curve.real_quote_reserves * BPS <= h.peakRq * (BPS - BigInt(P.drainExitBps))) exitAll = true;
           else if (slot - c.lastTradeSlot >= P.staleSlots) exitAll = true;
           else if (age >= mHold) exitAll = true;
