@@ -1,16 +1,22 @@
-// Surge-continuation pyramid bot for agent-fun/replay/v2 (pump.fun bonding curves).
+// Dual-sleeve paper bot for agent-fun/replay/v2 (pump.fun bonding curves).
 //
-// Structure, from dev-window evidence: a coin that suddenly takes in at least 1 SOL of net
-// buy flow inside 30 slots from at least five distinct non-creator wallets, with the price
-// up 5-150% across that window, still within 5% of the window's peak price, and the flow
-// accelerating (second half at least the first), tends to keep running often enough to pay.
-// The bot buys that confirmation near the peak instead of waiting for a dip, banks half the
-// position at +30%, moves the stop above the remaining cost, trails the rest, and pyramids
-// only into positions that are already profitable (price 10% above the last buy, value at
-// or above cost, short flow non-negative), each add sized by the 1%-of-reserve order cap so
-// stake grows with the curve. A second, pullback trigger buys 20-45% dips from a 300-slot
-// peak when the last few trades turn back to net buying. Losers are cut at -20%, on a
-// creator sell, on staleness, or at a 3000-slot hold cap.
+// Sleeve one is surge continuation: a coin that takes in at least 3 SOL of net buy flow
+// inside 30 slots from at least twelve distinct non-creator wallets, with the real reserve
+// up at least 8 SOL across that window, the price up 5-80% and at least 70% above its
+// create price, still within 8% of the window peak, the flow accelerating, and an early
+// bundle of clustered buyers in its first five slots, tends to keep running often enough
+// to pay. The bot buys that confirmation near the peak, banks half the position at +100%,
+// locks the rest at +80% over its remaining cost once the reserve has actually drained
+// 25% from its held peak or short flow turns negative (a plain price dip after banking
+// does not end a runner), trails the remainder 25% under its best value, and pyramids
+// only into profitable positions (price 15.5% above the last buy, value at least 20%
+// above cost), each add sized by the 1%-of-reserve order cap so stake grows with the
+// curve. Sleeve two is flush absorption: a coin whose price fell at least 50% from a
+// 200-slot peak with at least 10 SOL of peak reserve, then reclaimed 20% off its trough
+// on fresh net buying, is bought for the second leg, with faster 5% pyramid steps, a
+// +150% first take-profit, and its own trail. Losers are cut at -12%, on a creator sell,
+// on staleness, or at a 2000-slot hold cap, and a coin is not re-entered for 1600 slots
+// after an exit.
 //
 // Determinism: a pure function of the batches fed in. No clock, no randomness, no I/O. Time
 // is slots and event timestamps from the data itself. The hello caps bound every reply: at
@@ -209,6 +215,43 @@ export interface Params {
   flushMinNewBuySol: number;
   /** First pyramid add uses this smaller step (bps). */
   firstAddStepBps: number;
+  /** Deep adds: once position profit reaches this (bps, 0 = off), adds use deepAddStepBps
+   *  and the deep stake caps instead of the normal ones. */
+  deepAddMinProfitBps: number;
+  deepAddStepBps: number;
+  /** Deep-add stake cap (lamports, 0 = maxStakePerCoin). */
+  deepMaxStake: number;
+  /** Deep-add stake share cap (bps of reserve, 0 = stakeShareBps). */
+  deepStakeShareBps: number;
+  /** Reserve-gated adds: when real reserve grew at least rqAddGrowthBps since the last buy
+   *  and 10-slot net flow is at least rqAddFlowMin, the price step requirement becomes
+   *  rqAddStepBps (-1 = off). */
+  rqAddStepBps: number;
+  rqAddGrowthBps: number;
+  rqAddFlowMin: number;
+  /** Trail width after tp1 (bps, 0 = trailBps). */
+  postTp1TrailBps: number;
+  /** The post-tp1 lock only fires when reserve is at least this far (bps) under its held
+   *  peak or 30-slot net flow is negative (0 = lock always fires). */
+  lockGateRqDropBps: number;
+  /** Creator-sell exit only when the creator sell was at least this share (bps) of reserve
+   *  or the position is at most devSellWeakProfitBps above cost (0 = any creator sell). */
+  devSellMinRqBps: number;
+  devSellWeakProfitBps: number;
+  /** Second take-profit: sell tp2PartBps at value >= cost*(1+tp2Bps) after tp1 (0 = off). */
+  tp2Bps: number;
+  tp2PartBps: number;
+  /** When free position slots are at most this, surge entries need strong flow (0 = off). */
+  strongOnlySlotsLE: number;
+  /** Re-enter a coin only when its previous exit was profitable (or took tp1). */
+  reentryProfitOnly: boolean;
+  /** Guardrail probes only on bundle-history coins. */
+  probeBundleOnly: boolean;
+  /** Non-strong surge entries stake this share (bps) of the base stake (10000 = full). */
+  marginalStakeBps: number;
+  /** Pause new surge entries while realized PnL sits at least this far (lamports) under
+   *  its peak (0 = off). Flush entries continue. */
+  ddPauseLamports: number;
   /** Stake cap for flush-mode positions. */
   flushMaxStake: number;
   staleSlots: number;
@@ -285,21 +328,21 @@ export const DEFAULT_PARAMS: Params = {
   pbMaxDipBps: 4_500,
   stake: 50_000_000,
   minBuy: 10_000_000,
-  maxAdds: 12,
+  maxAdds: 10,
   addStepBps: 1_550,
   addDelay: 4,
   addFlowWindow: 10,
-  addFlowMin: 0,
+  addFlowMin: 500_000_000,
   addMaxRq: 0,
   maxStakePerCoin: 2_200_000_000,
-  buySlippageBps: 10_000,
+  buySlippageBps: 2_000,
   stakeShareBps: 800,
   addMinProfitBps: 2_000,
   sellShareBps: 9_000,
   tp1Bps: 10_000,
-  tp1PartBps: 6_000,
+  tp1PartBps: 4_500,
   slBps: 1_200,
-  slAfterTp1Bps: -6_000,
+  slAfterTp1Bps: -8_000,
   trailArmBps: 3_000,
   trailBps: 4_000,
   exitOnDevSell: true,
@@ -338,12 +381,12 @@ export const DEFAULT_PARAMS: Params = {
   flushFlowWindow: 20,
   flushMinBuyers: 5,
   flushMinRq: 4_000_000_000,
-  flushStake: 250_000_000,
-  flushAddStepBps: 1_000,
-  flushAddMinProfitBps: 1_000,
+  flushStake: 350_000_000,
+  flushAddStepBps: 500,
+  flushAddMinProfitBps: 500,
   flushAddDelay: 3,
   flushTp1Bps: 15_000,
-  flushTp1PartBps: 4_000,
+  flushTp1PartBps: 5_000,
   flushTrailBps: 4_000,
   flushTrailArmBps: 3_000,
   flushSlBps: 1_200,
@@ -366,20 +409,38 @@ export const DEFAULT_PARAMS: Params = {
   flushMinNewBuyers: 0,
   flushMinNewBuySol: 0,
   firstAddStepBps: 500,
-  flushMaxStake: 3_500_000_000,
-  staleSlots: 800,
-  maxHold: 2_000,
+  deepAddMinProfitBps: 0,
+  deepAddStepBps: 800,
+  deepMaxStake: 0,
+  deepStakeShareBps: 0,
+  rqAddStepBps: -1,
+  rqAddGrowthBps: 1_000,
+  rqAddFlowMin: 1_000_000_000,
+  postTp1TrailBps: 2_500,
+  lockGateRqDropBps: 2_500,
+  devSellMinRqBps: 0,
+  devSellWeakProfitBps: 3_000,
+  tp2Bps: 0,
+  tp2PartBps: 5_000,
+  strongOnlySlotsLE: 0,
+  reentryProfitOnly: false,
+  probeBundleOnly: false,
+  marginalStakeBps: 10_000,
+  ddPauseLamports: 0,
+  flushMaxStake: 5_000_000_000,
+  staleSlots: 400,
+  maxHold: 1_400,
   sellSlippageBps: 10_000,
   maxEntriesPerCoin: 2,
-  reentryCooldown: 800,
+  reentryCooldown: 1_600,
   tripTarget: 45,
   windowSeconds: 21_600,
-  probeStake: 20_000_000,
-  probeTpBps: 600,
-  probeSlBps: 800,
+  probeStake: 10_000_000,
+  probeTpBps: 400,
+  probeSlBps: 400,
   probeMaxHold: 300,
   probeMinReserve: 5_000_000_000,
-  probeMinFlow: 300_000_000,
+  probeMinFlow: 1_000_000_000,
 };
 
 interface Tick {
@@ -412,6 +473,8 @@ interface Coin {
   lastBuySlot: number;
   lastBuyVq: bigint;
   lastBuyVt: bigint;
+  lastBuyRq: bigint;
+  devSellSol: bigint;
   entries: number;
   lastExitSlot: number;
   devSellAt: number;
@@ -437,6 +500,7 @@ interface Held {
   openedSlot: number;
   best: bigint;
   tookTp1: boolean;
+  tookTp2: boolean;
   probe: boolean;
   peakRq: bigint;
 }
@@ -465,6 +529,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   const roundTripped = new Set<Pubkey>();
   const basis = new Map<Pubkey, { tokens: bigint; cost: bigint }>();
   let realized = 0n;
+  let peakRealized = 0n;
   let firstTs = -1;
   let lastTs = -1;
 
@@ -474,7 +539,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       c = {
         mint, createSlot: slot, creator: '', trades: 0, lastTradeSlot: slot,
         recent: [], prices: [], feeBps: 125n, complete: false, done: false,
-        buysSent: 0, spentSent: 0n, lastBuySlot: -1_000_000, lastBuyVq: 0n, lastBuyVt: 0n,
+        buysSent: 0, spentSent: 0n, lastBuySlot: -1_000_000, lastBuyVq: 0n, lastBuyVt: 0n, lastBuyRq: 0n, devSellSol: 0n,
         entries: 0, lastExitSlot: -1_000_000, devSellAt: -1_000_000, maxWhaleBuy: 0n, createVq: 0n, createVt: 0n, entryMode: 0, wonBefore: false, bigSellAt: -1_000_000, earlyBuyers: new Set(), bundleBuyers: new Set(), bundleBuySol: 0n, offQ: 0n, offT: 0n,
       };
       coins.set(mint, c);
@@ -618,7 +683,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         c.trades += 1;
         c.lastTradeSlot = e.slot;
         c.feeBps = BigInt(e.fee_basis_points) + BigInt(e.creator_fee_basis_points);
-        if (!e.is_buy && e.user === c.creator) c.devSellAt = e.slot;
+        if (!e.is_buy && e.user === c.creator) { c.devSellAt = e.slot; c.devSellSol = sol; }
         if (e.is_buy && e.user !== c.creator) {
           if (sol > c.maxWhaleBuy) c.maxWhaleBuy = sol;
           if (e.slot - c.createSlot <= P.launchMaxAge) c.earlyBuyers.add(e.user);
@@ -691,10 +756,12 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         if (h !== undefined && h.probe) held.delete(f.mint);
       }
       if (f.side === 'buy' && f.status === 'filled' && !held.has(f.mint)) {
-        held.set(f.mint, { mode: coins.get(f.mint)?.entryMode ?? 0, openedSlot: f.slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n });
+        held.set(f.mint, { mode: coins.get(f.mint)?.entryMode ?? 0, openedSlot: f.slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n });
       }
     }
 
+    if (realized > peakRealized) peakRealized = realized;
+    const ddPaused = P.ddPauseLamports > 0 && realized <= peakRealized - BigInt(P.ddPauseLamports);
     const elapsed = firstTs >= 0 && lastTs >= firstTs ? lastTs - firstTs : 0;
     const paceTarget = Math.floor((P.tripTarget * elapsed) / Math.max(1, P.windowSeconds));
     const behindPace = roundTripped.size + 8 < paceTarget;
@@ -728,8 +795,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       if (curve !== undefined) {
         c.lastBuyVq = curve.virtual_quote_reserves;
         c.lastBuyVt = curve.virtual_token_reserves;
+        c.lastBuyRq = curve.real_quote_reserves;
       }
-      if (probe && !held.has(c.mint)) held.set(c.mint, { mode: 0, openedSlot: slot, best: 0n, tookTp1: false, probe: true, peakRq: 0n });
+      if (probe && !held.has(c.mint)) held.set(c.mint, { mode: 0, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: true, peakRq: 0n });
       return true;
     };
 
@@ -765,7 +833,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const c = coins.get(mint);
       const curve = state.curves.get(mint);
       if (c === undefined || curve === undefined || curve.complete) continue;
-      const h = held.get(mint) ?? { mode: c.entryMode, openedSlot: slot, best: 0n, tookTp1: false, probe: false, peakRq: 0n };
+      const h = held.get(mint) ?? { mode: c.entryMode, openedSlot: slot, best: 0n, tookTp1: false, tookTp2: false, probe: false, peakRq: 0n };
       held.set(mint, h);
       if (curve.real_quote_reserves > h.peakRq) h.peakRq = curve.real_quote_reserves;
       const eff = effReserves(c, curve.virtual_quote_reserves, curve.virtual_token_reserves);
@@ -787,18 +855,28 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         const tp1Part = fl ? P.flushTp1PartBps : cl ? P.cleanTp1PartBps : m ? P.matureTp1PartBps : P.tp1PartBps;
         const slAfter = cl ? P.slAfterTp1Bps : m ? P.matureSlAfterTp1Bps : P.slAfterTp1Bps;
         const tArm = fl ? P.flushTrailArmBps : cl ? P.cleanTrailArmBps : m ? P.matureTrailArmBps : P.trailArmBps;
-        const tBps = fl ? P.flushTrailBps : cl ? P.cleanTrailBps : m ? P.matureTrailBps : P.trailBps;
+        const tBps = h.tookTp1 && P.postTp1TrailBps > 0 && !fl && !cl && !m ? P.postTp1TrailBps : fl ? P.flushTrailBps : cl ? P.cleanTrailBps : m ? P.matureTrailBps : P.trailBps;
         const mHold = cl ? P.cleanMaxHold : m ? P.matureMaxHold : P.maxHold;
         if (!h.tookTp1 && value * BPS >= cost * (BPS + BigInt(tp1))) {
           sellTokens = (pos.token_amount * BigInt(tp1Part)) / BPS;
           h.tookTp1 = true;
           h.best = 0n;
+        } else if (h.tookTp1 && !h.tookTp2 && P.tp2Bps > 0 && !fl && !cl && !m && value * BPS >= cost * (BPS + BigInt(P.tp2Bps))) {
+          sellTokens = (pos.token_amount * BigInt(P.tp2PartBps)) / BPS;
+          h.tookTp2 = true;
+          h.best = 0n;
         } else {
-          const slNow = h.tookTp1 ? slAfter : fl ? P.flushSlBps : cl ? P.cleanSlBps : P.slBps;
+          let slNow = h.tookTp1 ? slAfter : fl ? P.flushSlBps : cl ? P.cleanSlBps : P.slBps;
+          if (h.tookTp1 && P.lockGateRqDropBps > 0 && !fl && !cl && !m) {
+            const rqDropped = h.peakRq > 0n && curve.real_quote_reserves * BPS <= h.peakRq * (BPS - BigInt(P.lockGateRqDropBps));
+            const flowNeg = windowFlow(c, slot, 30).net < 0n;
+            if (!rqDropped && !flowNeg) slNow = P.slBps;
+          }
+          const devSellBig = P.devSellMinRqBps <= 0 || c.devSellSol * BPS >= curve.real_quote_reserves * BigInt(P.devSellMinRqBps) || value * BPS <= cost * (BPS + BigInt(P.devSellWeakProfitBps));
           const gradHold = P.gradHoldRq > 0 && curve.real_quote_reserves >= BigInt(P.gradHoldRq);
           if (value * BPS <= cost * (BPS - BigInt(slNow))) exitAll = true;
           else if (!gradHold && h.best * BPS >= cost * (BPS + BigInt(tArm)) && value * BPS <= h.best * (BPS - BigInt(tBps))) exitAll = true;
-          else if (P.exitOnDevSell && c.devSellAt >= h.openedSlot) exitAll = true;
+          else if (P.exitOnDevSell && c.devSellAt >= h.openedSlot && devSellBig) exitAll = true;
           else if (P.bigSellLamports > 0 && c.bigSellAt >= h.openedSlot && value * BPS <= cost * (BPS + BigInt(P.bigSellMaxProfitBps))) exitAll = true;
           else if (windowFlow(c, slot, P.exitFlowWindow).net <= BigInt(P.exitFlowMin)) exitAll = true;
           else if (h.peakRq > 0n && curve.real_quote_reserves * BPS <= h.peakRq * (BPS - BigInt(P.drainExitBps))) exitAll = true;
@@ -807,7 +885,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         }
       }
       if (exitAll) {
-        if (value > cost) c.wonBefore = true;
+        if (value > cost || h.tookTp1) c.wonBefore = true;
         if (trySell(mint, pos.token_amount)) slotsFree += 1;
       } else if (sellTokens > 0n) {
         trySell(mint, sellTokens);
@@ -845,16 +923,22 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       if (c.lastBuyVq === 0n) continue;
       const vq = curve.virtual_quote_reserves;
       const vt = curve.virtual_token_reserves;
-      if (!priceAtLeastBps(vq, vt, c.lastBuyVq, c.lastBuyVt, h.mode === 3 ? P.flushAddStepBps : c.buysSent === 1 ? P.firstAddStepBps : P.addStepBps)) continue;
       const effA = effReserves(c, vq, vt);
       const value = sellValue(pos.token_amount, effA.vq, effA.vt, c.feeBps) - tx;
+      const deep = h.mode !== 3 && P.deepAddMinProfitBps > 0 && value * BPS >= pos.cost_lamports * (BPS + BigInt(P.deepAddMinProfitBps));
+      let stepBps = h.mode === 3 ? P.flushAddStepBps : deep ? P.deepAddStepBps : c.buysSent === 1 ? P.firstAddStepBps : P.addStepBps;
+      if (h.mode !== 3 && P.rqAddStepBps >= 0 && c.lastBuyRq > 0n && curve.real_quote_reserves * BPS >= c.lastBuyRq * (BPS + BigInt(P.rqAddGrowthBps)) && windowFlow(c, slot, 10).net >= BigInt(P.rqAddFlowMin)) {
+        stepBps = P.rqAddStepBps;
+      }
+      if (!priceAtLeastBps(vq, vt, c.lastBuyVq, c.lastBuyVt, stepBps)) continue;
       if (value * BPS < pos.cost_lamports * (BPS + BigInt(h.mode === 3 ? P.flushAddMinProfitBps : P.addMinProfitBps))) continue;
       if (P.addMaxRq > 0 && curve.real_quote_reserves > BigInt(P.addMaxRq)) continue;
       const f = windowFlow(c, slot, P.addFlowWindow);
       if (f.net < BigInt(P.addFlowMin)) continue;
-      const shareCap = (curve.real_quote_reserves * BigInt(P.stakeShareBps)) / BPS;
+      const shareBps = deep && P.deepStakeShareBps > 0 ? P.deepStakeShareBps : P.stakeShareBps;
+      const shareCap = (curve.real_quote_reserves * BigInt(shareBps)) / BPS;
       if (c.spentSent >= shareCap) continue;
-      const capStake = h.mode === 3 ? BigInt(P.flushMaxStake) : BigInt(P.maxStakePerCoin);
+      const capStake = h.mode === 3 ? BigInt(P.flushMaxStake) : deep && P.deepMaxStake > 0 ? BigInt(P.deepMaxStake) : BigInt(P.maxStakePerCoin);
       const roomStake = (capStake < shareCap ? capStake : shareCap) - c.spentSent;
       const cap = state.maxBuyLamports(mint);
       const target = cap < roomStake ? cap : roomStake;
@@ -1010,13 +1094,16 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     });
     for (const { c, flow, launch, mature, clean, flush, rqGrowth } of candidates) {
       if (slotsFree <= 0 || orderRoom <= 0) break;
+      if (P.reentryProfitOnly && c.entries > 0 && !c.wonBefore) continue;
+      if (P.strongOnlySlotsLE > 0 && slotsFree <= P.strongOnlySlotsLE && !flush && !clean && !mature && !launch && flow < BigInt(P.strongFlow)) continue;
+      if (ddPaused && !flush && !clean && !mature && !launch) continue;
       if (flush) c.entryMode = 3;
       else if (clean) c.entryMode = 2;
       else if (mature) c.entryMode = 1;
       else if (c.buysSent === 0) c.entryMode = 0;
       const strong = flow >= BigInt(P.strongFlow) || (P.strongRqGrowth > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth)) || (P.reentryStrong && c.wonBefore) || (P.surgeBundleBoost && !flush && !clean && !mature && isBundled(c));
       const strong2 = P.strongRqGrowth2 > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth2);
-      tryBuy(c, launch ? BigInt(P.launchStake) : clean ? BigInt(P.cleanStake) : flush ? (flow >= BigInt(P.flushStrongFlow) ? BigInt(P.flushStakeStrong) : BigInt(P.flushStake)) : mature ? BigInt(P.matureStake) : strong2 ? BigInt(P.stakeStrong2) : strong ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
+      tryBuy(c, launch ? BigInt(P.launchStake) : clean ? BigInt(P.cleanStake) : flush ? (flow >= BigInt(P.flushStrongFlow) ? BigInt(P.flushStakeStrong) : BigInt(P.flushStake)) : mature ? BigInt(P.matureStake) : strong2 ? BigInt(P.stakeStrong2) : strong ? BigInt(P.stakeStrong) : (BigInt(P.stake) * BigInt(P.marginalStakeBps)) / BPS, false);
     }
 
     // --- guardrail probes ---
@@ -1029,6 +1116,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
         if (curve.real_quote_reserves < BigInt(P.probeMinReserve)) continue;
+        if (P.probeBundleOnly && !isBundled(c)) continue;
         const f = windowFlow(c, slot, P.window);
         if (f.net < BigInt(P.probeMinFlow)) continue;
         probes.push({ c, flow: f.net });
