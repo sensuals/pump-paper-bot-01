@@ -51,6 +51,9 @@ export interface Params {
   strongFlow: number;
   /** Stake strong also when window reserve growth reaches this (0 = off). */
   strongRqGrowth: number;
+  /** Second stake tier for very large reserve growth. */
+  stakeStrong2: number;
+  strongRqGrowth2: number;
   /** Skip surge entries where the creator's window buys exceed this share (bps) of buy flow. */
   maxDevShareBps: number;
   /** Re-enter coins that previously exited in profit at strong stake. */
@@ -137,6 +140,54 @@ export interface Params {
   /** Surge entry price vs create price bounds (bps). */
   surgeMinRunupBps: number;
   surgeMaxRunupBps: number;
+  /** Clean-launch mode: fresh coins with broad early buying and little creator share. */
+  cleanEnabled: boolean;
+  cleanMaxAge: number;
+  cleanMinRq: number;
+  cleanMinBuyers: number;
+  cleanMinWhale: number;
+  cleanMaxDevShareBps: number;
+  cleanMinRunupBps: number;
+  cleanStake: number;
+  cleanTp1Bps: number;
+  cleanTp1PartBps: number;
+  cleanSlBps: number;
+  cleanTrailArmBps: number;
+  cleanTrailBps: number;
+  cleanMaxHold: number;
+  cleanMaxAdds: number;
+  /** Flush-absorption mode: bundle pump flushed, organic buyers absorbing the dip. */
+  flushEnabled: boolean;
+  flushWindow: number;
+  flushMinPeakRq: number;
+  flushMinDipBps: number;
+  flushMinReclaimBps: number;
+  flushMinFlow: number;
+  flushFlowWindow: number;
+  flushMinBuyers: number;
+  flushMinRq: number;
+  flushStake: number;
+  flushAddStepBps: number;
+  flushAddMinProfitBps: number;
+  flushAddDelay: number;
+  flushTp1Bps: number;
+  flushTp1PartBps: number;
+  flushTrailBps: number;
+  flushTrailArmBps: number;
+  flushSlBps: number;
+  flushStakeStrong: number;
+  flushStrongFlow: number;
+  /** CPPI-style stake scaling by realized PnL. */
+  cppiEnabled: boolean;
+  cppiGainBps: number;
+  cppiMinBps: number;
+  cppiMaxBps: number;
+  /** Rank entry candidates by reserve growth instead of net flow. */
+  sortByRqGrowth: boolean;
+  /** First pyramid add uses this smaller step (bps). */
+  firstAddStepBps: number;
+  /** Stake cap for flush-mode positions. */
+  flushMaxStake: number;
   staleSlots: number;
   maxHold: number;
   sellSlippageBps: number;
@@ -172,6 +223,8 @@ export const DEFAULT_PARAMS: Params = {
   stakeStrong: 400_000_000,
   strongFlow: 5_000_000_000,
   strongRqGrowth: 0,
+  stakeStrong2: 400_000_000,
+  strongRqGrowth2: 0,
   maxDevShareBps: 10_000,
   reentryStrong: false,
   drainExitBps: 10000,
@@ -210,12 +263,12 @@ export const DEFAULT_PARAMS: Params = {
   stake: 50_000_000,
   minBuy: 10_000_000,
   maxAdds: 6,
-  addStepBps: 1_500,
+  addStepBps: 1_550,
   addDelay: 4,
   addFlowWindow: 10,
   addFlowMin: 0,
   addMaxRq: 0,
-  maxStakePerCoin: 2_300_000_000,
+  maxStakePerCoin: 2_200_000_000,
   buySlippageBps: 10_000,
   stakeShareBps: 800,
   addMinProfitBps: 2_000,
@@ -238,11 +291,53 @@ export const DEFAULT_PARAMS: Params = {
   surge2MinRqGrowth: 12_000_000_000,
   surgeMinRunupBps: 7_000,
   surgeMaxRunupBps: 1_000_000,
+  cleanEnabled: false,
+  cleanMaxAge: 8,
+  cleanMinRq: 3_000_000_000,
+  cleanMinBuyers: 6,
+  cleanMinWhale: 1_500_000_000,
+  cleanMaxDevShareBps: 2_000,
+  cleanMinRunupBps: 3_000,
+  cleanStake: 100_000_000,
+  cleanTp1Bps: 5_000,
+  cleanTp1PartBps: 5_000,
+  cleanSlBps: 1_500,
+  cleanTrailArmBps: 3_000,
+  cleanTrailBps: 2_500,
+  cleanMaxHold: 1_500,
+  cleanMaxAdds: 4,
+  flushEnabled: true,
+  flushWindow: 200,
+  flushMinPeakRq: 10_000_000_000,
+  flushMinDipBps: 5_000,
+  flushMinReclaimBps: 2_000,
+  flushMinFlow: 2_000_000_000,
+  flushFlowWindow: 20,
+  flushMinBuyers: 5,
+  flushMinRq: 4_000_000_000,
+  flushStake: 250_000_000,
+  flushAddStepBps: 1_000,
+  flushAddMinProfitBps: 1_000,
+  flushAddDelay: 3,
+  flushTp1Bps: 15_000,
+  flushTp1PartBps: 4_000,
+  flushTrailBps: 4_000,
+  flushTrailArmBps: 3_000,
+  flushSlBps: 1_200,
+  flushStakeStrong: 250_000_000,
+  flushStrongFlow: 5_000_000_000,
+  cppiEnabled: false,
+  cppiGainBps: 500,
+  cppiMinBps: 7_000,
+  cppiMaxBps: 16_000,
+  sortByRqGrowth: false,
+  firstAddStepBps: 500,
+  flushMaxStake: 3_500_000_000,
   staleSlots: 800,
   maxHold: 2_000,
   sellSlippageBps: 10_000,
   maxEntriesPerCoin: 2,
-  reentryCooldown: 500,
+  reentryCooldown: 400,
   tripTarget: 45,
   windowSeconds: 21_600,
   probeStake: 20_000_000,
@@ -331,6 +426,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   const held = new Map<Pubkey, Held>();
   const selling = new Set<Pubkey>();
   const roundTripped = new Set<Pubkey>();
+  const basis = new Map<Pubkey, { tokens: bigint; cost: bigint }>();
+  let realized = 0n;
   let firstTs = -1;
   let lastTs = -1;
 
@@ -507,6 +604,19 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     }
     for (const f of batch.fills) {
       if (f.status === 'filled' && !f.client_id.startsWith('_')) {
+        const b = basis.get(f.mint) ?? { tokens: 0n, cost: 0n };
+        if (f.side === 'buy') {
+          b.tokens += BigInt(f.token_amount);
+          b.cost += BigInt(f.quote_lamports) + BigInt(f.fee_lamports);
+        } else if (b.tokens > 0n) {
+          const sold = BigInt(f.token_amount);
+          const costPart = (b.cost * sold) / b.tokens;
+          realized += BigInt(f.quote_lamports) - BigInt(f.fee_lamports) - costPart;
+          b.tokens -= sold;
+          b.cost -= costPart;
+          if (b.tokens <= 0n) { b.tokens = 0n; b.cost = 0n; }
+        }
+        basis.set(f.mint, b);
         const c = coinOf(f.mint, f.slot);
         if (f.side === 'buy') {
           c.offQ += BigInt(f.quote_lamports) - BigInt(f.fee_lamports);
@@ -549,7 +659,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       const already = spentThisBatch.get(c.mint) ?? 0n;
       const room = cap - already;
       if (room <= 0n) return false;
-      const amount = target < room ? target : room;
+      let scaled = target;
+      if (P.cppiEnabled && !probe) {
+        let mult = 10_000 + Number((realized * BigInt(P.cppiGainBps)) / 1_000_000_000n);
+        if (mult < P.cppiMinBps) mult = P.cppiMinBps;
+        if (mult > P.cppiMaxBps) mult = P.cppiMaxBps;
+        scaled = (target * BigInt(mult)) / BPS;
+      }
+      const amount = scaled < room ? scaled : room;
       if (amount < BigInt(P.minBuy)) return false;
       if (free < amount + tx) return false;
       orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
@@ -618,18 +735,20 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         else if (age >= P.probeMaxHold) exitAll = true;
       } else {
         const m = h.mode === 1;
-        const tp1 = m ? P.matureTp1Bps : P.tp1Bps;
-        const tp1Part = m ? P.matureTp1PartBps : P.tp1PartBps;
-        const slAfter = m ? P.matureSlAfterTp1Bps : P.slAfterTp1Bps;
-        const tArm = m ? P.matureTrailArmBps : P.trailArmBps;
-        const tBps = m ? P.matureTrailBps : P.trailBps;
-        const mHold = m ? P.matureMaxHold : P.maxHold;
+        const cl = h.mode === 2;
+        const fl = h.mode === 3;
+        const tp1 = fl ? P.flushTp1Bps : cl ? P.cleanTp1Bps : m ? P.matureTp1Bps : P.tp1Bps;
+        const tp1Part = fl ? P.flushTp1PartBps : cl ? P.cleanTp1PartBps : m ? P.matureTp1PartBps : P.tp1PartBps;
+        const slAfter = cl ? P.slAfterTp1Bps : m ? P.matureSlAfterTp1Bps : P.slAfterTp1Bps;
+        const tArm = fl ? P.flushTrailArmBps : cl ? P.cleanTrailArmBps : m ? P.matureTrailArmBps : P.trailArmBps;
+        const tBps = fl ? P.flushTrailBps : cl ? P.cleanTrailBps : m ? P.matureTrailBps : P.trailBps;
+        const mHold = cl ? P.cleanMaxHold : m ? P.matureMaxHold : P.maxHold;
         if (!h.tookTp1 && value * BPS >= cost * (BPS + BigInt(tp1))) {
           sellTokens = (pos.token_amount * BigInt(tp1Part)) / BPS;
           h.tookTp1 = true;
           h.best = 0n;
         } else {
-          const slNow = h.tookTp1 ? slAfter : P.slBps;
+          const slNow = h.tookTp1 ? slAfter : fl ? P.flushSlBps : cl ? P.cleanSlBps : P.slBps;
           const gradHold = P.gradHoldRq > 0 && curve.real_quote_reserves >= BigInt(P.gradHoldRq);
           if (value * BPS <= cost * (BPS - BigInt(slNow))) exitAll = true;
           else if (!gradHold && h.best * BPS >= cost * (BPS + BigInt(tArm)) && value * BPS <= h.best * (BPS - BigInt(tBps))) exitAll = true;
@@ -674,29 +793,30 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         tryBuy(c, tgt < room ? tgt : room, false);
         continue;
       }
-      if (c.buysSent > P.maxAdds) continue;
-      if (slot - c.lastBuySlot < P.addDelay) continue;
-      if (c.spentSent >= BigInt(P.maxStakePerCoin)) continue;
+      if (c.buysSent > (h.mode === 2 ? P.cleanMaxAdds : P.maxAdds)) continue;
+      if (slot - c.lastBuySlot < (h.mode === 3 ? P.flushAddDelay : P.addDelay)) continue;
+      if (c.spentSent >= BigInt(h.mode === 3 ? P.flushMaxStake : P.maxStakePerCoin)) continue;
       if (c.lastBuyVq === 0n) continue;
       const vq = curve.virtual_quote_reserves;
       const vt = curve.virtual_token_reserves;
-      if (!priceAtLeastBps(vq, vt, c.lastBuyVq, c.lastBuyVt, P.addStepBps)) continue;
+      if (!priceAtLeastBps(vq, vt, c.lastBuyVq, c.lastBuyVt, h.mode === 3 ? P.flushAddStepBps : c.buysSent === 1 ? P.firstAddStepBps : P.addStepBps)) continue;
       const effA = effReserves(c, vq, vt);
       const value = sellValue(pos.token_amount, effA.vq, effA.vt, c.feeBps) - tx;
-      if (value * BPS < pos.cost_lamports * (BPS + BigInt(P.addMinProfitBps))) continue;
+      if (value * BPS < pos.cost_lamports * (BPS + BigInt(h.mode === 3 ? P.flushAddMinProfitBps : P.addMinProfitBps))) continue;
       if (P.addMaxRq > 0 && curve.real_quote_reserves > BigInt(P.addMaxRq)) continue;
       const f = windowFlow(c, slot, P.addFlowWindow);
       if (f.net < BigInt(P.addFlowMin)) continue;
       const shareCap = (curve.real_quote_reserves * BigInt(P.stakeShareBps)) / BPS;
       if (c.spentSent >= shareCap) continue;
-      const roomStake = (BigInt(P.maxStakePerCoin) < shareCap ? BigInt(P.maxStakePerCoin) : shareCap) - c.spentSent;
+      const capStake = h.mode === 3 ? BigInt(P.flushMaxStake) : BigInt(P.maxStakePerCoin);
+      const roomStake = (capStake < shareCap ? capStake : shareCap) - c.spentSent;
       const cap = state.maxBuyLamports(mint);
       const target = cap < roomStake ? cap : roomStake;
       tryBuy(c, target, false);
     }
 
     // --- entries ---
-    const candidates: { c: Coin; flow: bigint; launch: boolean; mature?: boolean; rqGrowth?: bigint }[] = [];
+    const candidates: { c: Coin; flow: bigint; launch: boolean; mature?: boolean; clean?: boolean; flush?: boolean; rqGrowth?: bigint }[] = [];
     for (const mint of touched) {
       const c = coins.get(mint);
       if (c === undefined || c.done || c.complete) continue;
@@ -735,6 +855,62 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         candidates.push({ c, flow: c.maxWhaleBuy, launch: true });
       }
     }
+    if (P.flushEnabled) {
+      const alreadyF = new Set(candidates.map((x) => x.c.mint));
+      for (const mint of touched) {
+        if (alreadyF.has(mint)) continue;
+        const c = coins.get(mint);
+        if (c === undefined || c.done || c.complete) continue;
+        if (state.positions.has(mint) || held.has(mint)) continue;
+        if (slot - c.lastExitSlot < P.reentryCooldown) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        if (curve.real_quote_reserves < BigInt(P.flushMinRq)) continue;
+        let peak: PriceMark | null = null;
+        for (const m of c.prices) {
+          if (m.slot <= slot - P.flushWindow) continue;
+          if (peak === null || m.vq * peak.vt > peak.vq * m.vt) peak = m;
+        }
+        if (peak === null || peak.rq < BigInt(P.flushMinPeakRq)) continue;
+        if (peak.slot >= slot - 2) continue;
+        const vq = curve.virtual_quote_reserves;
+        const vt = curve.virtual_token_reserves;
+        if (priceAtLeastBps(vq, vt, peak.vq, peak.vt, -P.flushMinDipBps + 1)) continue;
+        let trough: PriceMark | null = null;
+        for (const m of c.prices) {
+          if (m.slot <= peak.slot) continue;
+          if (trough === null || m.vq * trough.vt < trough.vq * m.vt) trough = m;
+        }
+        if (trough === null) continue;
+        if (!priceAtLeastBps(vq, vt, trough.vq, trough.vt, P.flushMinReclaimBps)) continue;
+        const f = windowFlow(c, slot, P.flushFlowWindow);
+        if (f.net < BigInt(P.flushMinFlow) || f.buyers < P.flushMinBuyers) continue;
+        candidates.push({ c, flow: f.net, launch: false, mature: false, clean: false, flush: true });
+      }
+    }
+    if (P.cleanEnabled) {
+      const alreadyC = new Set(candidates.map((x) => x.c.mint));
+      for (const mint of touched) {
+        if (alreadyC.has(mint)) continue;
+        const c = coins.get(mint);
+        if (c === undefined || c.done || c.complete) continue;
+        if (state.positions.has(mint) || held.has(mint)) continue;
+        if (c.entries > 0) continue;
+        const age = slot - c.createSlot;
+        if (age < 1 || age > P.cleanMaxAge) continue;
+        if (c.devSellAt >= c.createSlot) continue;
+        if (c.createVq === 0n) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        if (curve.real_quote_reserves < BigInt(P.cleanMinRq)) continue;
+        if (c.maxWhaleBuy < BigInt(P.cleanMinWhale)) continue;
+        if (c.earlyBuyers.size < P.cleanMinBuyers) continue;
+        if (!priceAtLeastBps(curve.virtual_quote_reserves, curve.virtual_token_reserves, c.createVq, c.createVt, P.cleanMinRunupBps)) continue;
+        const f = windowFlow(c, slot, P.cleanMaxAge + 2);
+        if (f.devShareBps > P.cleanMaxDevShareBps) continue;
+        candidates.push({ c, flow: c.maxWhaleBuy, launch: false, mature: false, clean: true });
+      }
+    }
     if (P.matureEnabled && slotsFree >= 3) {
       const alreadyM = new Set(candidates.map((x) => x.c.mint));
       for (const mint of touched) {
@@ -755,13 +931,20 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         candidates.push({ c, flow: f.net, launch: false, mature: true });
       }
     }
-    candidates.sort((a, b) => (a.flow > b.flow ? -1 : a.flow < b.flow ? 1 : a.c.mint < b.c.mint ? -1 : 1));
-    for (const { c, flow, launch, mature, rqGrowth } of candidates) {
+    candidates.sort((a, b) => {
+      const ka = P.sortByRqGrowth ? (a.rqGrowth ?? a.flow) : a.flow;
+      const kb = P.sortByRqGrowth ? (b.rqGrowth ?? b.flow) : b.flow;
+      return ka > kb ? -1 : ka < kb ? 1 : a.c.mint < b.c.mint ? -1 : 1;
+    });
+    for (const { c, flow, launch, mature, clean, flush, rqGrowth } of candidates) {
       if (slotsFree <= 0 || orderRoom <= 0) break;
-      if (mature) c.entryMode = 1;
+      if (flush) c.entryMode = 3;
+      else if (clean) c.entryMode = 2;
+      else if (mature) c.entryMode = 1;
       else if (c.buysSent === 0) c.entryMode = 0;
       const strong = flow >= BigInt(P.strongFlow) || (P.strongRqGrowth > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth)) || (P.reentryStrong && c.wonBefore);
-      tryBuy(c, launch ? BigInt(P.launchStake) : mature ? BigInt(P.matureStake) : strong ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
+      const strong2 = P.strongRqGrowth2 > 0 && (rqGrowth ?? 0n) >= BigInt(P.strongRqGrowth2);
+      tryBuy(c, launch ? BigInt(P.launchStake) : clean ? BigInt(P.cleanStake) : flush ? (flow >= BigInt(P.flushStrongFlow) ? BigInt(P.flushStakeStrong) : BigInt(P.flushStake)) : mature ? BigInt(P.matureStake) : strong2 ? BigInt(P.stakeStrong2) : strong ? BigInt(P.stakeStrong) : BigInt(P.stake), false);
     }
 
     // --- guardrail probes ---
