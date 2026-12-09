@@ -261,6 +261,15 @@ export interface Params {
   timeStopMaxProfitBps: number;
   /** Time-stop applies only to surge-mode positions (flush reclaims run slower). */
   timeStopSurgeOnly: boolean;
+  /** Flush-mode time-stop override: slots (0 = use timeStopSlots) and profit cap bps
+   *  (-1 = use timeStopMaxProfitBps). Flush reclaims can be given a longer leash than
+   *  marginal surge holds, or a tighter one, independently. */
+  timeStopFlushSlots: number;
+  timeStopFlushMaxProfitBps: number;
+  /** Probe stake scale (bps) applied while the market regime is weak (aggregate flow
+   *  below regimeFlowMin over regimeWindow). 10000 = unchanged. Probes bleed in
+   *  low-flow segments; this trims their size there without touching surge stakes. */
+  probeRegimeStakeBps: number;
   /** Reserve time-stop: exit when held at least this many slots and the real reserve is
    *  below the reserve at entry (0 = off). */
   rqTimeStopSlots: number;
@@ -438,7 +447,7 @@ export const DEFAULT_PARAMS: Params = {
   rqAddStepBps: -1,
   rqAddGrowthBps: 1_000,
   rqAddFlowMin: 1_000_000_000,
-  postTp1TrailBps: 2_500,
+  postTp1TrailBps: 2000,
   lockGateRqDropBps: 2_500,
   devSellMinRqBps: 0,
   devSellWeakProfitBps: 3_000,
@@ -449,9 +458,12 @@ export const DEFAULT_PARAMS: Params = {
   probeBundleOnly: false,
   marginalStakeBps: 10_000,
   ddPauseLamports: 0,
-  timeStopSlots: 300,
-  timeStopMaxProfitBps: 500,
+  timeStopSlots: 265,
+  timeStopMaxProfitBps: 400,
   timeStopSurgeOnly: false,
+  timeStopFlushSlots: 0,
+  timeStopFlushMaxProfitBps: -1,
+  probeRegimeStakeBps: 10_000,
   rqTimeStopSlots: 0,
   negFlowMinAge: 0,
   negFlowMaxProfitBps: 1_000_000,
@@ -927,7 +939,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           else if (P.exitOnDevSell && c.devSellAt >= h.openedSlot && devSellBig) exitAll = true;
           else if (P.bigSellLamports > 0 && c.bigSellAt >= h.openedSlot && value * BPS <= cost * (BPS + BigInt(P.bigSellMaxProfitBps))) exitAll = true;
           else if (age >= P.negFlowMinAge && value * BPS <= cost * (BPS + BigInt(P.negFlowMaxProfitBps)) && windowFlow(c, slot, P.exitFlowWindow).net <= BigInt(P.exitFlowMin)) exitAll = true;
-          else if (P.timeStopSlots > 0 && (!P.timeStopSurgeOnly || h.mode === 0) && age >= P.timeStopSlots && value * BPS <= cost * (BPS + BigInt(P.timeStopMaxProfitBps))) exitAll = true;
+          else if (P.timeStopSlots > 0 && (!P.timeStopSurgeOnly || h.mode === 0) && age >= (fl && P.timeStopFlushSlots > 0 ? P.timeStopFlushSlots : P.timeStopSlots) && value * BPS <= cost * (BPS + BigInt(fl && P.timeStopFlushMaxProfitBps >= 0 ? P.timeStopFlushMaxProfitBps : P.timeStopMaxProfitBps))) exitAll = true;
           else if (P.rqTimeStopSlots > 0 && age >= P.rqTimeStopSlots && h.entryRq > 0n && curve.real_quote_reserves < h.entryRq) exitAll = true;
           else if (h.peakRq > 0n && curve.real_quote_reserves * BPS <= h.peakRq * (BPS - BigInt(P.drainExitBps))) exitAll = true;
           else if (slot - c.lastTradeSlot >= P.staleSlots) exitAll = true;
@@ -1174,7 +1186,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       probes.sort((a, b) => (a.flow > b.flow ? -1 : a.flow < b.flow ? 1 : a.c.mint < b.c.mint ? -1 : 1));
       for (const { c } of probes) {
         if (slotsFree <= 0 || orderRoom <= 0) break;
-        tryBuy(c, BigInt(P.probeStake), true);
+        tryBuy(c, regimeWeak ? (BigInt(P.probeStake) * BigInt(P.probeRegimeStakeBps)) / BPS : BigInt(P.probeStake), true);
       }
     }
 
